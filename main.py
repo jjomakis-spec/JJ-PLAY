@@ -1,3 +1,6 @@
+
+JJ_Player_v23_7_Auto_Next_Track.py
+100%
 # -*- coding: utf-8 -*-
 """JJ Player v23.7 - Auto next track, fast playlist scrolling and double-tap loading - Kivy / Pydroid 3
    Left: vertical playlist/folder tree. Right: tracks, BPM and musical key.
@@ -1885,3 +1888,4 @@ class TraktorBrowser(App):
 
 if __name__ == "__main__":
     TraktorBrowser().run()
+Εμφάνιση JJ_Player_v23_7_Auto_Next_Track.py.
