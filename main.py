@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""JJ Player v23.1 - Fixed information line and removed empty player space - Kivy / Pydroid 3
+"""JJ Player v23.7 - Auto next track, fast playlist scrolling and double-tap loading - Kivy / Pydroid 3
    Left: vertical playlist/folder tree. Right: tracks, BPM and musical key.
    Playlist references are matched using normalized filenames.
 """
@@ -45,7 +45,17 @@ except Exception:
     check_permission = None
 
 DEFAULT_NML = "/storage/9C33-6BBD/collection.nml"
-PAGE_SIZE = 1000000  # Render the whole selected playlist; ScrollView handles browsing.
+# Traktor track colour numbers (INFO COLOR attribute) -> RGBA.
+TRAKTOR_COLORS = {
+    "1": (0.95, 0.20, 0.20, 1),   # red
+    "2": (1.00, 0.55, 0.10, 1),   # orange
+    "3": (1.00, 0.88, 0.15, 1),   # yellow
+    "4": (0.25, 0.85, 0.30, 1),   # green
+    "5": (0.20, 0.55, 1.00, 1),   # blue
+    "6": (0.62, 0.35, 0.95, 1),   # violet
+    "7": (0.95, 0.30, 0.75, 1),   # magenta
+}
+PAGE_SIZE = 1000000  # Kept for compatibility; track rows are loaded on demand.
 
 # ---------- Helpers ----------
 def normalized(text):
@@ -130,6 +140,8 @@ def parse_nml(path):
             "bpm": bpm,
             "key": key,
             "info_key": info.get("KEY", "") if info is not None else "",
+            "color": (str(info.get("COLOR", info.get("COLORID", info.get("TRACK_COLOR", "")))).strip()
+                      if info is not None else ""),
             "duration": duration,
             "cues": cues,
         }
@@ -163,7 +175,10 @@ def parse_nml(path):
                     item["refs"].append(pk.get("KEY", ""))
         return item
 
-    playlist_tree = parse_node(playlists_root.find("NODE") or playlists_root)
+    root_node = playlists_root.find("NODE")
+    if root_node is None:  # NB: an XML Element with no children is falsy, so never use "or" here.
+        root_node = playlists_root
+    playlist_tree = parse_node(root_node)
     del tree, root, collection, playlists_root
     return {"path": path, "tracks": tracks, "index": index,
             "playlist_tree": playlist_tree, "track_count": len(tracks)}
@@ -180,12 +195,39 @@ class AndroidMediaSound:
         self._stopped = False
         self._started = False
         self._saved_pos = 0.0
+        self._completed = False
+        self._listener = None
         self._player.setDataSource(path)
         self._player.prepare()
+        # Some devices reset getCurrentPosition() to 0 after the track ends, which made the
+        # position-based end check miss it. A real completion callback is reliable.
+        try:
+            from jnius import PythonJavaClass, java_method
+
+            class _Done(PythonJavaClass):
+                __javainterfaces__ = ['android/media/MediaPlayer$OnCompletionListener']
+                __javacontext__ = 'app'
+
+                def __init__(self, owner):
+                    super().__init__()
+                    self.owner = owner
+
+                @java_method('(Landroid/media/MediaPlayer;)V')
+                def onCompletion(self, mp):
+                    self.owner._completed = True
+                    self.owner._saved_pos = 0.0
+
+            self._listener = _Done(self)
+            self._player.setOnCompletionListener(self._listener)
+        except Exception:
+            self._listener = None
 
     @property
     def state(self):
         try:
+            if self._completed:
+                self._stopped = True
+                return 'stop'
             if self._player.isPlaying():
                 return 'play'
             if self._paused:
@@ -206,6 +248,7 @@ class AndroidMediaSound:
         if self._stopped:
             self._player.seekTo(int(self._saved_pos * 1000))
             self._stopped = False
+        self._completed = False
         self._player.start()
         self._started = True
         self._paused = False
@@ -228,6 +271,7 @@ class AndroidMediaSound:
         except Exception:
             pass
         self._paused = False
+        self._completed = False
         self._stopped = True
         self._started = False
 
@@ -303,7 +347,7 @@ class WaveformWidget(Widget):
             Color(0.12, 0.16, 0.17, 1)
             Line(points=[x, mid, x + w, mid], width=dp(0.6))
             # Dense, mirrored green waveform across the entire available width.
-            bars = max(100, int(w / dp(1.2)))
+            bars = max(90, min(220, int(w / dp(3.0))))
             samples = self.samples or []
             bar_step = w / bars
             for i in range(bars):
@@ -352,30 +396,13 @@ class WaveformWidget(Widget):
 
 class TrackTitleButton(Button):
     """Button that distinguishes a normal tap from a long press."""
-    def __init__(self, on_tap=None, on_long_press=None, **kwargs):
+    def __init__(self, on_tap=None, **kwargs):
         super().__init__(**kwargs)
         self.on_tap_callback = on_tap
-        self.on_long_callback = on_long_press
-        self._long_event = None
-        self._long_fired = False
-        self.bind(on_press=self._pressed, on_release=self._released)
-
-    def _pressed(self, *_):
-        self._long_fired = False
-        if self._long_event:
-            self._long_event.cancel()
-        self._long_event = Clock.schedule_once(self._fire_long, 0.65)
-
-    def _fire_long(self, *_):
-        self._long_fired = True
-        if self.on_long_callback:
-            self.on_long_callback()
+        self.bind(on_release=self._released)
 
     def _released(self, *_):
-        if self._long_event:
-            self._long_event.cancel()
-            self._long_event = None
-        if not self._long_fired and self.on_tap_callback:
+        if self.on_tap_callback:
             self.on_tap_callback()
 
 
@@ -458,8 +485,11 @@ class TraktorBrowser(App):
         self.current_playlist = None
         self._playlist_rows_cache = {}
         self._playlist_select_generation = 0
+        self._track_playlist_names_cache = {}
         self.selected_playlist_id = None
         self.selected_track_key = None
+        self.last_track_tap = 0.0
+        self.last_track_tap_key = None
         self.current_rows = []
         self.waveform_cache = {}
         self.filtered_rows = []
@@ -475,6 +505,7 @@ class TraktorBrowser(App):
         self.player_status = None
         self.track_info = None
         self._last_track_info_update = 0.0
+        self._auto_advance_pending = False
         self.play_btn = None
         self.last_track_tap = 0.0
         self.last_track_tap_key = None
@@ -565,6 +596,9 @@ class TraktorBrowser(App):
         self.cue_next_btn = Button(text="NEXT CUE", size_hint_x=None, width=dp(112), background_normal="", background_color=self.blue, color=(0.03, 0.06, 0.08, 1), font_size="12sp", bold=True)
         self.cue_next_btn.bind(on_release=lambda *_: self.jump_saved_marker("all", 1))
         cue_row.add_widget(self.cue_next_btn)
+        self.info_btn = Button(text="INFO", size_hint_x=None, width=dp(70), background_normal="", background_color=self.blue, color=(0.03, 0.06, 0.08, 1), font_size="12sp", bold=True)
+        self.info_btn.bind(on_release=lambda *_: self.show_current_track_info())
+        cue_row.add_widget(self.info_btn)
         cue_row.add_widget(Widget())
         player_controls.add_widget(cue_row)
         player_panel.add_widget(player_controls)
@@ -613,9 +647,9 @@ class TraktorBrowser(App):
         self.right.add_widget(tools)
 
         # Table header
-        self.table = GridLayout(cols=1, spacing=0, size_hint=(None, None), width=dp(689))
+        self.table = GridLayout(cols=1, spacing=0, size_hint=(None, None), width=dp(364))
         self.table.bind(minimum_height=self.table.setter("height"))
-        self.table_scroll = ScrollView(do_scroll_x=True, do_scroll_y=True, bar_width=dp(5))
+        self.table_scroll = ScrollView(do_scroll_x=False, do_scroll_y=True, bar_width=dp(3), scroll_distance=dp(12), scroll_timeout=100)
         self.table_scroll.add_widget(self.table)
         self.right.add_widget(self.table_scroll)
 
@@ -636,6 +670,12 @@ class TraktorBrowser(App):
         if request_permissions is None:
             self.load_saved_or_default()
             return
+        # Android 11+: reading an SD card needs "All files access", granted by the user in Settings.
+        if not self.has_all_files_access() and not getattr(self, "_asked_all_files", False):
+            self._asked_all_files = True
+            self.status.text = "Allow 'All files access' for JJ Player, then come back."
+            if self.request_all_files_access():
+                return  # on_resume() continues once the user returns from Settings.
         permissions = [
             "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.WRITE_EXTERNAL_STORAGE",
@@ -655,6 +695,38 @@ class TraktorBrowser(App):
             self.status.text = "Music/SD card file access permission is required in Pydroid Settings."
             print("JJ permission request error:", exc)
             Clock.schedule_once(lambda _dt: self.load_saved_or_default(), 0.6)
+
+    def has_all_files_access(self):
+        try:
+            from jnius import autoclass
+            if autoclass("android.os.Build$VERSION").SDK_INT < 30:
+                return True
+            return bool(autoclass("android.os.Environment").isExternalStorageManager())
+        except Exception:
+            return True
+
+    def request_all_files_access(self):
+        try:
+            from jnius import autoclass
+            Intent = autoclass("android.content.Intent")
+            Settings = autoclass("android.provider.Settings")
+            Uri = autoclass("android.net.Uri")
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            intent.setData(Uri.parse("package:" + activity.getPackageName()))
+            activity.startActivity(intent)
+            return True
+        except Exception as exc:
+            print("JJ all-files access error:", exc)
+            return False
+
+    def on_pause(self):
+        return True  # keep the app (and music) alive when switching to Settings.
+
+    def on_resume(self):
+        if getattr(self, "_asked_all_files", False) and not getattr(self, "_resumed_after_ask", False):
+            self._resumed_after_ask = True
+            Clock.schedule_once(lambda _dt: self.request_storage_access(), 0.3)
 
     def _storage_permission_result(self, permissions, grants):
         """Continue loading after Android displays the permission prompt."""
@@ -726,6 +798,7 @@ class TraktorBrowser(App):
         self.data = result
         self._playlist_rows_cache = {}
         self._playlist_select_generation = 0
+        self._track_playlist_names_cache = {}
         try:
             os.makedirs(self.user_data_dir, exist_ok=True)
             with open(os.path.join(self.user_data_dir, "current_nml.txt"), "w", encoding="utf-8") as f:
@@ -874,8 +947,8 @@ class TraktorBrowser(App):
         self.render_page()
 
     def draw_table_header(self):
-        row = BoxLayout(orientation="horizontal", size_hint=(None, None), width=dp(470), height=dp(28), spacing=dp(1))
-        for text, width in [("#", 24), ("ARTIST", 120), ("TITLE", 190), ("BPM", 48), ("KEY", 48)]:
+        row = BoxLayout(orientation="horizontal", size_hint=(None, None), width=dp(364), height=dp(28), spacing=0)
+        for text, width in [("#", 20), ("ARTIST", 100), ("TITLE", 160), ("BPM", 42), ("KEY", 42)]:
             lab = Label(text=f"[b]{text}[/b]", markup=True, size_hint_x=None, width=dp(width),
                         color=self.accent, font_size="11sp", halign="left", valign="middle")
             lab.bind(size=lambda inst, val: setattr(inst, "text_size", val))
@@ -896,32 +969,42 @@ class TraktorBrowser(App):
     def _append_track_batch(self, *_):
         total = len(self.filtered_rows)
         start = getattr(self, "rendered_count", 0)
-        # Render a small first batch immediately, then fill the list in short
-        # UI-thread batches so selecting a playlist shows tracks quickly.
-        end = min(total, start + 80)
+        # Render only a small batch. More rows are added only when the user
+        # scrolls near the bottom; never build an entire huge playlist in the
+        # background, because thousands of Kivy widgets freeze Android.
+        end = min(total, start + 100)
         for i in range(start, end):
             track = self.filtered_rows[i]
-            row = BoxLayout(orientation="horizontal", size_hint=(None, None), width=dp(430), height=dp(25), spacing=0)
+            row = BoxLayout(orientation="horizontal", size_hint=(None, None), width=dp(364), height=dp(25), spacing=0)
             track_key = (normalized(track.get("file", "")), normalized(track.get("artist", "")), normalized(track.get("title", "")))
             bg = (0.10, 0.34, 0.23, 1) if track_key == self.selected_track_key else ((0.105, 0.12, 0.145, 1) if (i % 2 == 0) else (0.075, 0.09, 0.11, 1))
             with row.canvas.before:
-                Color(*bg)
+                bg_instruction = Color(*bg)
                 rect = Rectangle(pos=row.pos, size=row.size)
+            color_rgba = TRAKTOR_COLORS.get(str(track.get("color", "")).strip())
+            if color_rgba:
+                with row.canvas.before:
+                    Color(*color_rgba)
+                    color_bar = Rectangle(pos=row.pos, size=(dp(5), row.height))
+                row.bind(pos=lambda w, p, r=color_bar: setattr(r, "pos", p),
+                         size=lambda w, sz, r=color_bar: setattr(r, "size", (dp(5), sz[1])))
+            row._jj_track_key = track_key
+            row._jj_bg_instruction = bg_instruction
+            row._jj_base_bg = bg
             row.bind(pos=lambda w, p, r=rect: setattr(r, "pos", p),
                      size=lambda w, s, r=rect: setattr(r, "size", s))
             vals = [str(i + 1), track.get("artist", ""),
                     track.get("title", "") or os.path.splitext(track.get("file", ""))[0],
                     track.get("bpm", ""), track.get("key", "")]
-            widths = [24, 120, 190, 48, 48]
+            widths = [20, 100, 160, 42, 42]
             for j, (val, width) in enumerate(zip(vals, widths)):
                 if j in (1, 2):
                     cell = TrackTitleButton(
                         text=str(val), size_hint_x=None, width=dp(width),
-                        color=self.text_color, font_size="10sp", halign="left", valign="middle",
+                        color=color_rgba or self.text_color, font_size="10sp", halign="left", valign="middle",
                         shorten=True, shorten_from="right", background_normal="",
                         background_color=(0, 0, 0, 0), padding=(dp(2), 0),
-                        on_tap=lambda t=track: self.on_track_tap(t),
-                        on_long_press=lambda t=track: self.show_track_details(t))
+                        on_tap=lambda t=track: self.on_track_tap(t))
                     cell.bind(size=lambda inst, size: setattr(inst, "text_size", size))
                 else:
                     cell = Label(text=str(val), size_hint_x=None, width=dp(width), color=self.text_color,
@@ -933,16 +1016,17 @@ class TraktorBrowser(App):
         self.rendered_count = end
         if total:
             self.page_label.text = f"1–{end:,} of {total:,}" if end < total else f"{total:,} tracks"
-            # Continue rendering in small slices without blocking the first view.
-            if end < total and not getattr(self, "_track_batch_scheduled", False):
-                self._track_batch_scheduled = True
-                Clock.schedule_once(self._append_track_batch_safe, 0.01)
+            # Do not recursively render the rest of the playlist here.
+            # _on_track_scroll loads the next batch only when the user browses
+            # down to the end of the currently rendered rows.
         else:
             self.page_label.text = "No tracks found"
 
     def _on_track_scroll(self, _scroll, scroll_y):
         # Prefetch the next batch before the user reaches the end of the visible list.
-        if (scroll_y < 0.25
+        # Add a small batch only near the bottom; schedule it on the next frame
+        # so Kivy can finish handling the current finger/scroll event first.
+        if (scroll_y < 0.72
                 and getattr(self, "rendered_count", 0) < len(self.filtered_rows)
                 and not getattr(self, "_track_batch_scheduled", False)):
             self._track_batch_scheduled = True
@@ -1170,10 +1254,29 @@ class TraktorBrowser(App):
         return ""
 
     def on_track_tap(self, track):
-        """A single tap selects the track, loads it into the player, and starts playback."""
-        self.last_track_tap = time.monotonic()
-        self.last_track_tap_key = track.get("file", "")
-        self.select_track(track, autoplay=True)
+        """Single tap highlights; a quick second tap loads and plays the track."""
+        now = time.monotonic()
+        key = (normalized(track.get("file", "")), normalized(track.get("artist", "")), normalized(track.get("title", "")))
+        same_track = key == self.last_track_tap_key
+        is_double_tap = same_track and (now - self.last_track_tap) <= 3.5
+        self.last_track_tap = 0.0 if is_double_tap else now
+        self.last_track_tap_key = None if is_double_tap else key
+        self.selected_track_key = key
+        self._highlight_track_rows()
+        if is_double_tap:
+            self.select_track(track, autoplay=True)
+
+    def _highlight_track_rows(self):
+        """Update selection colors without rebuilding hundreds of row widgets."""
+        if not hasattr(self, "table"):
+            return
+        for row in self.table.children:
+            row_key = getattr(row, "_jj_track_key", None)
+            color_instruction = getattr(row, "_jj_bg_instruction", None)
+            base_bg = getattr(row, "_jj_base_bg", None)
+            if row_key is None or color_instruction is None or base_bg is None:
+                continue
+            color_instruction.rgba = (0.10, 0.34, 0.23, 1) if row_key == self.selected_track_key else base_bg
 
     def analyze_audio_waveform(self, path, buckets=180):
         """Return real per-segment peak levels using WAV or an installed ffmpeg decoder."""
@@ -1281,9 +1384,9 @@ class TraktorBrowser(App):
     def select_track(self, track, autoplay=False):
         self.current_track = track
         self.selected_track_key = (normalized(track.get("file", "")), normalized(track.get("artist", "")), normalized(track.get("title", "")))
-        # Repaint rows immediately so the tapped track remains highlighted.
-        if hasattr(self, "table"):
-            self.render_page()
+        # Update only existing row colors; never clear and rebuild the list
+        # while the user is scrolling or loading a track.
+        self._highlight_track_rows()
         title = track.get("title") or track.get("file") or "Unknown track"
         artist = track.get("artist", "")
         self.player_status.text = ((artist + " — ") if artist else "") + title[:120]
@@ -1343,27 +1446,57 @@ class TraktorBrowser(App):
 
     def update_playback_position(self, _dt):
         sound = self.current_sound
-        if not sound or not self.current_track:
+        track = self.current_track
+        if not sound or not track:
             return
         try:
             now = time.monotonic()
             if now - self._last_track_info_update >= 1.0:
                 self._last_track_info_update = now
                 self._update_track_info()
-            if sound.state == "play":
+            state = sound.state
+            if state == "play":
                 if time.monotonic() >= self.seek_override_until:
                     pos = float(sound.get_pos() or 0.0)
                     self.paused_position = pos
                     self.waveform.set_position(pos)
-            elif sound.state == "stop" and self.play_btn.text == "PAUSE":
-                # Only a real stop/completion advances; a paused/loading player does not.
-                Clock.schedule_once(lambda _d: self.play_adjacent_track(1), 0.15)
+            elif state == "stop" and self.play_btn.text == "PAUSE" and not self._auto_advance_pending:
+                # A finished track advances once. The delayed callback verifies that
+                # the user has not manually selected/stopped another track meanwhile.
+                self._auto_advance_pending = True
                 self.play_btn.text = "PLAY"
+                Clock.schedule_once(
+                    lambda _d, finished_sound=sound, finished_track=track:
+                        self._auto_advance_if_still_finished(finished_sound, finished_track),
+                    0.15,
+                )
         except Exception:
             pass
 
+    def _auto_advance_if_still_finished(self, finished_sound, finished_track):
+        """Advance once only if the same track really finished playing."""
+        try:
+            if self.current_sound is not finished_sound or self.current_track is not finished_track:
+                return
+            if self.play_btn is None or self.play_btn.text != "PLAY":
+                return
+            if finished_sound.state != "stop":
+                return
+            self.play_adjacent_track(1)
+        except Exception:
+            pass
+        finally:
+            self._auto_advance_pending = False
+
+    def show_current_track_info(self):
+        """INFO button: show details of the track that is loaded/playing."""
+        track = self.current_track
+        if not track:
+            self.status.text = "No track selected. Tap a track first."
+            return
+        self.show_track_details(track)
+
     def show_track_details(self, track):
-        """Long-press a track to see its details without cluttering the main screen."""
         title = track.get("title") or os.path.splitext(track.get("file", ""))[0] or "—"
         artist = track.get("artist") or "—"
         duration = float(track.get("duration", 0) or 0)
@@ -1388,10 +1521,15 @@ class TraktorBrowser(App):
         popup.open()
 
     def _playlist_names_for_track(self, track):
-        """Return playlist names containing this track, in NML tree order."""
+        """Return cached playlist names; playback UI calls this several times per second."""
         if not self.data:
             return []
         target = normalized(track.get("file", ""))
+        cache = getattr(self, "_track_playlist_names_cache", None)
+        if cache is None:
+            cache = self._track_playlist_names_cache = {}
+        if target in cache:
+            return cache[target]
         matches = []
         def walk(node):
             if node.get("refs"):
@@ -1402,7 +1540,9 @@ class TraktorBrowser(App):
             for child in node.get("children", []):
                 walk(child)
         walk(self.data.get("playlist_tree", {}))
-        return list(dict.fromkeys(matches))
+        result = list(dict.fromkeys(matches))
+        cache[target] = result
+        return result
 
     def jump_saved_marker(self, marker_type, direction):
         """Move one saved CUE or LOOP at a time in chronological order."""
